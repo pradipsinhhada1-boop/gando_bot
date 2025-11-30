@@ -12,8 +12,6 @@ import aiohttp,tempfile
 from urllib.parse import urlparse, urlunparse
 
 import os
-
-import aiosqlite
 import tempfile
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
@@ -26,6 +24,8 @@ from storage import read_listings, update_listing_by_id
 from config import STORAGE_CHANNEL_ID
 from aiogram.types import InputMediaPhoto
 from aiogram.exceptions import TelegramBadRequest
+
+import asyncpg
 
 # Helper to extract file_id and message_id from either dict or Message
 def extract_upload_result_info(sent):
@@ -257,18 +257,52 @@ async def send_photo_via_http(bot, chat_id, file_path, *, log_prefix=""):
         print(log_prefix, "Exception in send_photo_via_http:", repr(e))
         return None
 
+# Assumes you already created get_pg_pool()
+# If not, we will plug it in afterwards.
+_pg_pool = None
+
+async def get_pg_pool():
+    global _pg_pool
+    if _pg_pool is None:
+        _pg_pool = await asyncpg.create_pool(
+            user="gando_user",
+            password="gando_pass",
+            database="gando",
+            host="localhost",
+            port=5432,
+            min_size=1,
+            max_size=5
+        )
+    return _pg_pool
+
 async def _save_preview_fields_to_db(listing_id: str, from_chat: str, msg_id: str, preview_file_id: str):
-    """Persist the three preview-related fields into listings table."""
+    """
+    Update preview-related fields in the listings table (PostgreSQL version).
+    """
+    sql = """
+        UPDATE listings
+        SET
+            from_chat_id_channel_preview = $1,
+            message_id_channel_preview   = $2,
+            preview_upload_file_id       = $3
+        WHERE listing_id = $4
+    """
+
     try:
-        async with aiosqlite.connect(str(DB_PATH)) as conn:
+        pool = await get_pg_pool()
+        async with pool.acquire() as conn:
             await conn.execute(
-                "UPDATE listings SET from_chat_id_channel_preview = ?, message_id_channel_preview = ?, preview_upload_file_id = ? WHERE listing_id = ?",
-                (str(from_chat), str(msg_id), str(preview_file_id), listing_id)
+                sql,
+                int(from_chat) if from_chat else None,
+                int(msg_id) if msg_id else None,
+                preview_file_id if preview_file_id else None,
+                listing_id
             )
-            await conn.commit()
-            print(f"[DB] saved preview fields for {listing_id} -> {from_chat},{msg_id},{preview_file_id}")
+        #print(f"[DB] saved preview fields for {listing_id} -> {from_chat},{msg_id},{preview_file_id}")
+
     except Exception as e:
         print(f"[DB] failed to save preview fields for {listing_id}: {e}")
+
 
 def _sanitize_url_strip_port(url: str) -> str:
     try:

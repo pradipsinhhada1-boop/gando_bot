@@ -5,7 +5,7 @@ Money operations and ledger helpers.
 # payments.py
 from decimal import Decimal, ROUND_DOWN
 from datetime import datetime
-import time
+import time, traceback
 
 from storage import (
     read_users,
@@ -70,8 +70,14 @@ async def transfer_coins(buyer_identifier, seller_identifier, amount):
                 users[i]["coins"] = (u["coins"] + seller_gets).quantize(DECIMALS, rounding=ROUND_DOWN)
                 users[i]["total_earned"] = (u["total_earned"] + seller_gets).quantize(DECIMALS, rounding=ROUND_DOWN)            
         await write_users(users)
+
     except Exception as e:
-        return False, "Internal write error", Decimal("0")
+        print("[transfer_coins] write_users FAILED:", repr(e))
+        traceback.print_exc()
+        # while debugging you can expose the error:
+        return False, f"Internal write error: {e}", Decimal("0")
+        # later you can go back to:
+        # return False, "Internal write error", Decimal("0")
 
     # 4) ensure appid_2s (best-effort, non-fatal)
     try:

@@ -23,7 +23,6 @@ RATE_SLEEP_SECONDS = 4  # 60 / 15 = 4 seconds between posts
 
 # make sure RATE_SLEEP_SECONDS is defined, e.g. RATE_SLEEP_SECONDS = 4
 import asyncio
-import aiosqlite
 import traceback
 # top of file (add these imports)
 
@@ -43,6 +42,18 @@ import tempfile
 import traceback
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
+import asyncpg
+_pg_pool = None
+
+async def get_pg_pool():
+    global _pg_pool
+    if _pg_pool is None:
+        _pg_pool = await asyncpg.create_pool(
+            dsn=os.environ.get("PG_DSN", "postgresql://gando_user:gando_pass@127.0.0.1:5432/gando"),
+            min_size=1,
+            max_size=5,
+        )
+    return _pg_pool
 
 # Make sure thumbnail dir exists (top-level config)
 THUMB_DIR = Path("thumbnails")
@@ -70,7 +81,7 @@ async def send_photo_via_http(bot, chat_id, file_path, *, log_prefix=""):
     """Raw multipart upload to Telegram API. Returns parsed 'result' dict or None."""
     token = getattr(bot, "token", None)
     if not token:
-        print(log_prefix, "send_photo_via_http: bot token missing")
+        #print(log_prefix, "send_photo_via_http: bot token missing")
         return None
     url = f"https://api.telegram.org/bot{token}/sendPhoto"
     filename = os.path.basename(file_path) or "photo.jpg"
@@ -86,14 +97,14 @@ async def send_photo_via_http(bot, chat_id, file_path, *, log_prefix=""):
                     try:
                         j = json.loads(text)
                     except Exception:
-                        print(log_prefix, "send_photo_via_http: non-json response:", text[:200])
+                        #print(log_prefix, "send_photo_via_http: non-json response:", text[:200])
                         return None
                     if not j.get("ok"):
-                        print(log_prefix, "send_photo_via_http: API returned ok=false:", j)
+                        #print(log_prefix, "send_photo_via_http: API returned ok=false:", j)
                         return None
                     return j.get("result")
     except Exception as e:
-        print(log_prefix, "send_photo_via_http exception:", repr(e))
+        #print(log_prefix, "send_photo_via_http exception:", repr(e))
         return None
 
 
@@ -136,7 +147,7 @@ async def create_and_persist_preview(bot, copied_msg, item, listing_id):
     # If preview already exists (and not explicitly 'no preview available') skip
     existing = item.get("preview_upload_file_id") or item.get("preview_uploaded_file_id")
     if existing and str(existing).strip() and str(existing).lower() != "no preview available":
-        print(log_prefix, "preview already exists; skipping creation.")
+        #print(log_prefix, "preview already exists; skipping creation.")
         return True
 
     # collect candidates: from copied_msg first, then item fallbacks
@@ -144,7 +155,7 @@ async def create_and_persist_preview(bot, copied_msg, item, listing_id):
     try:
         if getattr(copied_msg, "video", None) and getattr(copied_msg.video, "thumbnail", None):
             fid = copied_msg.video.thumbnail.file_id
-            print(log_prefix, "copied_msg.video.thumbnail ->", fid)
+            #print(log_prefix, "copied_msg.video.thumbnail ->", fid)
             candidates.append(fid)
     except Exception:
         pass
@@ -153,14 +164,14 @@ async def create_and_persist_preview(bot, copied_msg, item, listing_id):
             photos = copied_msg.photo
             pf = photos[-1] if len(photos) else photos[0]
             fid = getattr(pf, "file_id", None)
-            print(log_prefix, "copied_msg.photo ->", fid)
+            #print(log_prefix, "copied_msg.photo ->", fid)
             candidates.append(fid)
     except Exception:
         pass
     try:
         if getattr(copied_msg, "document", None) and getattr(copied_msg.document, "thumbnail", None):
             fid = copied_msg.document.thumbnail.file_id
-            print(log_prefix, "copied_msg.document.thumbnail ->", fid)
+            #print(log_prefix, "copied_msg.document.thumbnail ->", fid)
             candidates.append(fid)
     except Exception:
         pass
@@ -173,7 +184,7 @@ async def create_and_persist_preview(bot, copied_msg, item, listing_id):
             continue
         if k == "thumb" and isinstance(v, dict) and v.get("file_id"):
             v = v["file_id"]
-        print(log_prefix, f"candidate from item[{k}] ->", v)
+        #print(log_prefix, f"candidate from item[{k}] ->", v)
         candidates.append(v)
 
     # dedupe & filter
@@ -181,7 +192,7 @@ async def create_and_persist_preview(bot, copied_msg, item, listing_id):
     candidates = [c for c in candidates if c and (c not in seen and not seen.add(c))]
 
     if not candidates:
-        print(log_prefix, "no thumbnail candidates; marking no preview")
+        #print(log_prefix, "no thumbnail candidates; marking no preview")
         await _save_preview_fields_to_db(listing_id, "", "", "no preview available")
         item["preview_upload_file_id"] = "no preview available"
         return False
@@ -191,7 +202,7 @@ async def create_and_persist_preview(bot, copied_msg, item, listing_id):
         try:
             ok = await download_telegram_file_to_path(bot, cand, dest_path, log_prefix=log_prefix)
             if not ok:
-                print(log_prefix, "download failed for candidate", cand)
+                #print(log_prefix, "download failed for candidate", cand)
                 continue
 
             # upload via raw HTTP multipart; fallback to aiogram send if needed
@@ -201,10 +212,10 @@ async def create_and_persist_preview(bot, copied_msg, item, listing_id):
                     with open(dest_path, "rb") as fh:
                         sent_result = await bot.send_photo(chat_id=int(STORAGE_CHANNEL_ID), photo=fh, caption=None)
                 except Exception as e:
-                    print(log_prefix, "upload fallback failed:", repr(e))
+                    #print(log_prefix, "upload fallback failed:", repr(e))
                     sent_result = None
 
-            print(log_prefix, "upload raw result:", repr(sent_result))
+            #print(log_prefix, "upload raw result:", repr(sent_result))
             stored_msg_id, uploaded_file_id = extract_upload_result_info(sent_result)
 
             if uploaded_file_id and stored_msg_id:
@@ -213,26 +224,26 @@ async def create_and_persist_preview(bot, copied_msg, item, listing_id):
                 item["from_chat_id_channel_preview"] = str(STORAGE_CHANNEL_ID)
                 item["message_id_channel_preview"] = str(stored_msg_id)
                 item["preview_upload_file_id"] = uploaded_file_id
-                print(log_prefix, "preview created and persisted:", uploaded_file_id, stored_msg_id)
+                #print(log_prefix, "preview created and persisted:", uploaded_file_id, stored_msg_id)
                 return True
 
             # If upload returned no file_id
             had_existing = bool(item.get("preview_upload_file_id") and str(item.get("preview_upload_file_id")).strip() and str(item.get("preview_upload_file_id")).lower() != "no preview available")
             if had_existing:
-                print(log_prefix, "upload didn't return file_id but existing preview exists; keep existing")
+                #print(log_prefix, "upload didn't return file_id but existing preview exists; keep existing")
                 return True
             else:
-                print(log_prefix, "upload did not return file_id; marking no preview")
+                #print(log_prefix, "upload did not return file_id; marking no preview")
                 await _save_preview_fields_to_db(listing_id, "", "", "no preview available")
                 item["preview_upload_file_id"] = "no preview available"
                 return False
 
         except Exception as e:
-            print(log_prefix, "candidate handling exception:", repr(e))
+            #print(log_prefix, "candidate handling exception:", repr(e))
             continue
 
     # exhausted
-    print(log_prefix, "all candidates exhausted; marking no preview")
+    #print(log_prefix, "all candidates exhausted; marking no preview")
     await _save_preview_fields_to_db(listing_id, "", "", "no preview available")
     item["preview_upload_file_id"] = "no preview available"
     return False
@@ -240,7 +251,7 @@ async def create_and_persist_preview(bot, copied_msg, item, listing_id):
 
 # ---------- clean publish_pending_listings ----------
 async def publish_pending_listings(bot):
-    print("[PUB] publisher started (SQL version)")
+    #print("[PUB] publisher started (SQL version)")
     await ensure_listings_extra_columns()
 
     while True:
@@ -267,7 +278,7 @@ async def publish_pending_listings(bot):
 
                 if not src_chat or not src_msg:
                     await mark_failed(lid, "missing source chat/message ids")
-                    print(f"[PUB] {lid} missing source ids -> marked failed")
+                    #print(f"[PUB] {lid} missing source ids -> marked failed")
                     await asyncio.sleep(1)
                     continue
 
@@ -290,7 +301,7 @@ async def publish_pending_listings(bot):
                     )
                     stored_message_id = extract_stored_msg_id(copied_msg)
                     await mark_published(lid, STORAGE_CHANNEL_ID, stored_message_id)
-                    print(f"[PUB] published {lid} -> {stored_message_id}")
+                    #print(f"[PUB] published {lid} -> {stored_message_id}")
 
                     # one-time: create & persist preview (safe; will no-op if preview already exists)
                     try:
@@ -309,13 +320,13 @@ async def publish_pending_listings(bot):
                             wait_for = int(retry_after) or 1
                         except Exception:
                             wait_for = 1
-                        print(f"[PUB] TelegramRetry-like ({exc_name}) sleeping {wait_for+1}s then retrying listing {lid}")
+                        #print(f"[PUB] TelegramRetry-like ({exc_name}) sleeping {wait_for+1}s then retrying listing {lid}")
                         await update_listing_by_id(lid, status="pending")
                         await asyncio.sleep(wait_for + 1)
                         break
 
                     # transient: one retry attempt after small backoff
-                    print(f"[PUB] publish failed for {lid}: {exc!s}. Backing off 5s and retrying once.")
+                    #print(f"[PUB] publish failed for {lid}: {exc!s}. Backing off 5s and retrying once.")
                     tb = traceback.format_exc()
                     await asyncio.sleep(5)
                     try:
@@ -326,7 +337,7 @@ async def publish_pending_listings(bot):
                         )
                         stored_message_id = extract_stored_msg_id(copied_msg)
                         await mark_published(lid, STORAGE_CHANNEL_ID, stored_message_id)
-                        print(f"[PUB] published {lid} after retry -> {stored_message_id}")
+                        #print(f"[PUB] published {lid} after retry -> {stored_message_id}")
 
                         # one-time preview creation for retry-success path
                         try:
@@ -339,7 +350,7 @@ async def publish_pending_listings(bot):
 
                     except Exception as exc2:
                         err_text = f"{exc_name}: {str(exc2)[:180]}"
-                        print(f"[PUB] retry failed for {lid}: {exc2!s}. Marking as failed.")
+                        #print(f"[PUB] retry failed for {lid}: {exc2!s}. Marking as failed.")
                         await mark_failed(lid, err_text)
                         await asyncio.sleep(1)
                         continue
@@ -348,7 +359,7 @@ async def publish_pending_listings(bot):
             await asyncio.sleep(1)
 
         except Exception as exc:
-            print("[PUB] unexpected error in publisher loop:", exc)
+            #print("[PUB] unexpected error in publisher loop:", exc)
             traceback.print_exc()
             await asyncio.sleep(5)
 
@@ -359,10 +370,10 @@ async def download_file_by_file_id(bot, file_id, dest_path, log_prefix=""):
     Prints strong debug messages (file_path and HTTP status).
     """
     try:
-        print(log_prefix, "download_file_by_file_id: trying file_id:", file_id)
+        #print(log_prefix, "download_file_by_file_id: trying file_id:", file_id)
         f = await bot.get_file(file_id)  # may raise
         file_path = getattr(f, "file_path", None)
-        print(log_prefix, "get_file returned file_path:", repr(file_path))
+        #print(log_prefix, "get_file returned file_path:", repr(file_path))
         if not file_path:
             return False
 
@@ -384,7 +395,7 @@ async def download_file_by_file_id(bot, file_id, dest_path, log_prefix=""):
             try:
                 async with aiohttp.ClientSession() as sess:
                     async with sess.get(url) as resp:
-                        print(log_prefix, "HTTP GET", url, "->", resp.status)
+                        #print(log_prefix, "HTTP GET", url, "->", resp.status)
                         if resp.status == 200:
                             data = await resp.read()
                             break
@@ -400,7 +411,7 @@ async def download_file_by_file_id(bot, file_id, dest_path, log_prefix=""):
                     try:
                         async with aiohttp.ClientSession() as sess:
                             async with sess.get(san) as resp2:
-                                print(log_prefix, "Sanitized GET", san, "->", resp2.status)
+                                #print(log_prefix, "Sanitized GET", san, "->", resp2.status)
                                 if resp2.status == 200:
                                     data = await resp2.read()
                                     break
@@ -435,7 +446,7 @@ async def download_file_by_file_id(bot, file_id, dest_path, log_prefix=""):
         os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)
         with open(dest_path, "wb") as fo:
             fo.write(data)
-        print(log_prefix, "Saved thumbnail to", dest_path)
+        #print(log_prefix, "Saved thumbnail to", dest_path)
         return True
 
     except Exception as e:
@@ -448,10 +459,10 @@ async def download_telegram_file_to_path(bot, file_id, dest_path, *, log_prefix=
     Writes bytes to dest_path (overwrites if exists). Returns dest_path or None.
     """
     try:
-        print(log_prefix, "download_telegram_file_to_path: start for file_id:", file_id)
+        #print(log_prefix, "download_telegram_file_to_path: start for file_id:", file_id)
         f = await bot.get_file(file_id)
         file_path = getattr(f, "file_path", None)
-        print(log_prefix, "get_file returned file_path:", repr(file_path))
+        #print(log_prefix, "get_file returned file_path:", repr(file_path))
         if not file_path:
             print(log_prefix, "No file_path from get_file() — abort.")
             return None
@@ -481,17 +492,17 @@ async def download_telegram_file_to_path(bot, file_id, dest_path, *, log_prefix=
         for url in urls_to_try:
             tried_urls.append(url)
             try:
-                print(log_prefix, "Attempting HTTP GET:", url)
+                #print(log_prefix, "Attempting HTTP GET:", url)
                 async with aiohttp.ClientSession() as session:
                     async with session.get(url) as resp:
-                        print(log_prefix, "HTTP status for", url, "->", resp.status)
+                        #print(log_prefix, "HTTP status for", url, "->", resp.status)
                         if resp.status == 200:
                             data_bytes = await resp.read()
                             break
                         else:
                             # log and continue
                             text = await resp.text()
-                            print(log_prefix, "Non-200 body snippet:", text[:200])
+                            ##print(log_prefix, "Non-200 body snippet:", text[:200])
             except Exception as e_http:
                 print(log_prefix, "HTTP GET failed for", url, "exception:", repr(e_http))
                 # try sanitized URL
@@ -543,7 +554,7 @@ async def download_telegram_file_to_path(bot, file_id, dest_path, *, log_prefix=
         with open(dest_path, "wb") as fo:
             fo.write(data_bytes)
 
-        print(log_prefix, "Saved downloaded bytes to:", dest_path)
+        #print(log_prefix, "Saved downloaded bytes to:", dest_path)
         return dest_path
 
     except Exception as e:
@@ -690,7 +701,7 @@ async def create_and_persist_preview(bot, copied_msg, item, listing_id):
             continue
         if k == "thumb" and isinstance(v, dict) and v.get("file_id"):
             v = v["file_id"]
-        print(log_prefix, f"candidate from item[{k}] ->", v)
+        #print(log_prefix, f"candidate from item[{k}] ->", v)
         candidates.append(v)
 
     # dedupe & filter
@@ -725,7 +736,7 @@ async def create_and_persist_preview(bot, copied_msg, item, listing_id):
                     sent_result = None
 
             # debug print shape
-            print(log_prefix, "upload raw result:", repr(sent_result))
+            #print(log_prefix, "upload raw result:", repr(sent_result))
 
             stored_msg_id, uploaded_file_id = extract_upload_result_info(sent_result)
 
@@ -735,7 +746,7 @@ async def create_and_persist_preview(bot, copied_msg, item, listing_id):
                 item["from_chat_id_channel_preview"] = str(STORAGE_CHANNEL_ID)
                 item["message_id_channel_preview"] = str(stored_msg_id)
                 item["preview_upload_file_id"] = uploaded_file_id
-                print(log_prefix, "preview created and persisted:", uploaded_file_id, stored_msg_id)
+                #print(log_prefix, "preview created and persisted:", uploaded_file_id, stored_msg_id)
                 return True
 
             # If upload returned no file_id:
@@ -772,81 +783,106 @@ async def create_and_persist_preview(bot, copied_msg, item, listing_id):
 # Do the same insertion in the RETRY branch immediately after the retry copy/mark_published block.
 
 async def ensure_listings_extra_columns():
-    """Run once to add helpful debug columns if missing (safe to call repeatedly)."""
-    async with aiosqlite.connect(str(DB_PATH)) as conn:
-        try:
-            await conn.execute("ALTER TABLE listings ADD COLUMN last_error TEXT")
-        except Exception:
-            pass
-        try:
-            await conn.execute("ALTER TABLE listings ADD COLUMN retries INTEGER DEFAULT 0")
-        except Exception:
-            pass
-        await conn.commit()
-
-
+    """
+    Run once to add helpful debug columns if missing (safe to call repeatedly).
+    PostgreSQL version: uses IF NOT EXISTS instead of catching exceptions.
+    """
+    pool = await get_pg_pool()
+    async with pool.acquire() as conn:
+        # last_error
+        await conn.execute(
+            "ALTER TABLE listings ADD COLUMN IF NOT EXISTS last_error text"
+        )
+        # retries
+        await conn.execute(
+            "ALTER TABLE listings ADD COLUMN IF NOT EXISTS retries integer DEFAULT 0"
+        )
+        
 async def fetch_pending_batch(limit=BATCH_SIZE):
     """
-    Return list of dicts of pending listings (status '' or 'pending', and no channel copy).
+    Return list of dicts of pending listings:
+      - status is NULL or 'pending'
+      - and no channel copy (from_chat_id_channel IS NULL)
     Returns up to `limit` rows ordered by created_at ascending (oldest first).
+    PostgreSQL + asyncpg version.
     """
-    rows = []
-    async with aiosqlite.connect(str(DB_PATH)) as conn:
-        conn.row_factory = aiosqlite.Row
+    pool = await get_pg_pool()
+    async with pool.acquire() as conn:
         q = """
-        SELECT * FROM listings
-        WHERE (status = '' OR status = 'pending') 
-          AND (from_chat_id_channel IS NULL OR from_chat_id_channel = '')
+        SELECT *
+        FROM listings
+        WHERE (status IS NULL OR status = 'pending')
+          AND from_chat_id_channel IS NULL
         ORDER BY created_at ASC
-        LIMIT ?
+        LIMIT $1
         """
-        async with conn.execute(q, (limit,)) as cur:
-            async for r in cur:
-                rows.append(dict(r))
-    return rows
+        records = await conn.fetch(q, limit)
+        return [dict(r) for r in records]
 
 
-async def reserve_listing_in_db(listing_id):
+async def reserve_listing_in_db(listing_id: str) -> bool:
     """
     Attempt to atomically mark listing as 'in_progress' iff it's still pending.
     Returns True if we successfully reserved it, False otherwise.
+    PostgreSQL + asyncpg version.
     """
-    async with aiosqlite.connect(str(DB_PATH)) as conn:
-        # only mark in_progress if current status is pending/empty and channel ids not set
+    pool = await get_pg_pool()
+    async with pool.acquire() as conn:
         q = """
         UPDATE listings
         SET status = 'in_progress'
-        WHERE listing_id = ? AND (status = '' OR status = 'pending')
-          AND (from_chat_id_channel IS NULL OR from_chat_id_channel = '')
+        WHERE listing_id = $1
+          AND (status IS NULL OR status = 'pending')
+          AND from_chat_id_channel IS NULL
+        RETURNING listing_id
         """
-        cur = await conn.execute(q, (listing_id,))
-        await conn.commit()
-        # rowcount > 0 means we reserved it
-        try:
-            return cur.rowcount > 0
-        except Exception:
-            # fallback: assume success if the listing exists and was updated
-            return True
+        row = await conn.fetchrow(q, listing_id)
+        return row is not None
 
 
-async def mark_failed(listing_id, err_text):
-    """Mark row as failed and record last_error and increment retries."""
-    async with aiosqlite.connect(str(DB_PATH)) as conn:
+async def mark_failed(listing_id: str, err_text: str):
+    """
+    Mark row as failed and record last_error and increment retries.
+    PostgreSQL + asyncpg version.
+    """
+    pool = await get_pg_pool()
+    async with pool.acquire() as conn:
         await conn.execute(
-            "UPDATE listings SET status = 'failed', last_error = ?, retries = COALESCE(retries,0) + 1 WHERE listing_id = ?",
-            (err_text[:200], listing_id)
+            """
+            UPDATE listings
+            SET
+                status = 'failed',
+                last_error = $1,
+                retries = COALESCE(retries, 0) + 1
+            WHERE listing_id = $2
+            """,
+            err_text[:200],
+            listing_id,
         )
-        await conn.commit()
 
 
-async def mark_published(listing_id, stored_chat_id, stored_msg_id):
-    """Mark as published and set channel ids."""
-    async with aiosqlite.connect(str(DB_PATH)) as conn:
+async def mark_published(listing_id: str, stored_chat_id, stored_msg_id):
+    """
+    Mark as published and set channel ids.
+    PostgreSQL + asyncpg version.
+    """
+    pool = await get_pg_pool()
+    async with pool.acquire() as conn:
         await conn.execute(
-            "UPDATE listings SET status = 'published', from_chat_id_channel = ?, message_id_channel = ?, last_error = NULL WHERE listing_id = ?",
-            (str(stored_chat_id), str(stored_msg_id), listing_id)
+            """
+            UPDATE listings
+            SET
+                status = 'published',
+                from_chat_id_channel = $1,
+                message_id_channel   = $2,
+                last_error           = NULL
+            WHERE listing_id = $3
+            """,
+            int(stored_chat_id) if stored_chat_id is not None else None,
+            int(stored_msg_id) if stored_msg_id is not None else None,
+            listing_id,
         )
-        await conn.commit()
+
 
 PAGE_SIZE = 10
 # friendly labels for file types

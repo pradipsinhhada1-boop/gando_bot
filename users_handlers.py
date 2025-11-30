@@ -19,7 +19,7 @@ from decimal import Decimal
 from html import escape
 from datetime import datetime
 import traceback
-import aiosqlite
+import asyncpg
 from pathlib import Path
 import asyncio
 DATA_DIR = "gando"
@@ -122,34 +122,48 @@ async def handle_send_amount(message: types.Message, state: FSMContext):
 
 # helper: append request row
 
+
+# assumes you already have:
+#   lock = asyncio.Lock()
+#   async def get_pg_pool(): ...
+_pg_pool = None
+
+async def get_pg_pool():
+    global _pg_pool
+    if _pg_pool is None:
+        _pg_pool = await asyncpg.create_pool(
+            dsn=os.environ.get("PG_DSN", "postgresql://gando_user:gando_pass@127.0.0.1:5432/gando"),
+            min_size=1,
+            max_size=5,
+        )
+    return _pg_pool
+
 async def append_request_row(
     from_user_id: str,
     from_appid: str,
     to_user_id: str,
     archived_msg_id: str,
-    ist_iso: str
+    ist_iso: str,
 ):
     """
-    Insert a single request row into the requests table (SQLite).
-    Equivalent behavior to old CSV append.
+    Insert a single request row into the requests table (PostgreSQL).
+    Equivalent behavior to old CSV append / SQLite insert.
     """
     async with lock:
-        async with aiosqlite.connect(str(DB_PATH)) as conn:
+        pool = await get_pg_pool()
+        async with pool.acquire() as conn:
             await conn.execute(
                 """
                 INSERT INTO requests
                     (from_user_id, from_appid, to_user_id, archived_message_id, ist_time)
-                VALUES (?,?,?,?,?)
+                VALUES ($1, $2, $3, $4, $5)
                 """,
-                (
-                    str(from_user_id),
-                    str(from_appid or ""),
-                    str(to_user_id),
-                    str(archived_msg_id or ""),
-                    ist_iso,
-                )
+                int(from_user_id),                         # bigint
+                str(from_appid or ""),                     # text
+                int(to_user_id),                           # bigint
+                int(archived_msg_id) if archived_msg_id else None,  # bigint or NULL
+                ist_iso,                                   # timestamptz (Postgres will cast from text/ISO)
             )
-            await conn.commit()
 
 # helper: defensive msg_id extractor (copied_msg may be Message or MessageId or int)
 def extract_msg_id_from_copy(copied_msg):

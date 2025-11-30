@@ -7,7 +7,6 @@ import os
 from states import MultiListStates
 # re-import any helpers we need (local imports keep files independent)
 from storage import add_listing, get_user_by_id, read_listings
-
 from config import STORAGE_CHANNEL_ID
 # place near your other helpers
 from typing import Optional, Dict, Any
@@ -452,7 +451,7 @@ async def set_price_all(message: types.Message, state: FSMContext):
 
     await state.clear()
     if created:
-        await message.reply(f"Created {len(created)} listings: {', '.join(created)}")
+        await message.reply(f"Created {len(created)} listings successfully with price {price_int} and album '{common_album}'.")
     else:
         await message.reply("Failed to create listings due to internal error. Please try again later.")
 
@@ -509,7 +508,7 @@ async def ensure_db_video_index():
         fsize = l.get("file_size")
         info = {
             "listing_id": l.get("listing_id") or l.get("lid") or None,
-            "appid_2": l.get("appid_2") or l.get("seller_id") or "unknown",
+            "appid_2": l.get("appid_2") or "unknown",
             "title": l.get("title") or "untitled",
             "album": l.get("album") or "no-album",
             "file_type": ftype,
@@ -567,6 +566,117 @@ async def collect_content(message: types.Message, state: FSMContext, bot: Bot):
         await message.reply("Only sellers can create listings. Use /setrole seller to switch.")
         return
 
+    # ---------- helpers: per-user throttled sender w/ priorities ----------
+    # priorities: lower number => higher priority
+    # 0 = critical/duplication messages (highest)
+    # 1 = persistent/progress messages / important notices
+    # 2 = "Stored ..." (least useful / lowest priority)
+    throttle_seconds = 1.0
+
+    # create persistent maps on the function so they survive across calls
+    if not hasattr(collect_content, "_OUT_PENDING"):
+        collect_content._OUT_PENDING = {}        # uid -> pending dict {text, priority, reply_to_id, message_obj}
+        collect_content._OUT_TASKS = {}          # uid -> asyncio.Task
+        collect_content._OUT_LAST_TS = {}        # uid -> last sent timestamp (float)
+    _OUT_PENDING = collect_content._OUT_PENDING
+    _OUT_TASKS = collect_content._OUT_TASKS
+    _OUT_LAST_TS = collect_content._OUT_LAST_TS
+
+    def _now_ts():
+        return time.time()
+
+    async def _flush_after_delay(uid: int, delay: float):
+        # Wait then send the pending outgoing (if still present)
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return
+        # Acquire user lock before sending to avoid races with other handlers
+        lock = _get_user_lock(uid)
+        async with lock:
+            pending = _OUT_PENDING.pop(uid, None)
+            _OUT_TASKS.pop(uid, None)
+            if not pending:
+                return
+            try:
+                msg_obj = pending.get("message_obj")
+                text = pending.get("text")
+                reply_to_id = pending.get("reply_to_id")
+                if msg_obj:
+                    if reply_to_id:
+                        await msg_obj.reply(text, reply_to_message_id=reply_to_id)
+                    else:
+                        await msg_obj.reply(text)
+                _OUT_LAST_TS[uid] = _now_ts()
+            except Exception as exc:
+                print(f"[DBG] failed to flush pending outgoing for uid={uid}: {exc}")
+
+    async def _schedule_reply_locked(uid: int, msg_obj: types.Message, text: str, priority: int = 1, reply_to_id: int = None):
+        """
+        Internal: schedule a reply assuming the caller already holds the user lock.
+        This avoids re-acquiring the same lock (which caused the deadlock).
+        """
+        last_ts = _OUT_LAST_TS.get(uid, 0.0)
+        now = _now_ts()
+        elapsed = now - last_ts
+        # immediate send if throttle window passed
+        if elapsed >= throttle_seconds:
+            try:
+                if reply_to_id:
+                    await msg_obj.reply(text, reply_to_message_id=reply_to_id)
+                else:
+                    await msg_obj.reply(text)
+                _OUT_LAST_TS[uid] = _now_ts()
+            except Exception as exc:
+                print(f"[DBG] immediate send failed for uid={uid} (locked-path): {exc}")
+            return
+
+        # inside throttle window: schedule/replace pending per priority rules
+        pending = _OUT_PENDING.get(uid)
+        if pending is None:
+            remaining = max(0.0, throttle_seconds - elapsed)
+            _OUT_PENDING[uid] = {
+                "text": text,
+                "priority": priority,
+                "reply_to_id": reply_to_id,
+                "message_obj": msg_obj,
+            }
+            # schedule flush task
+            task = asyncio.create_task(_flush_after_delay(uid, remaining))
+            _OUT_TASKS[uid] = task
+        else:
+            existing_pr = pending.get("priority", 2)
+            # smaller priority number wins (higher priority)
+            if priority < existing_pr:
+                _OUT_PENDING[uid] = {
+                    "text": text,
+                    "priority": priority,
+                    "reply_to_id": reply_to_id,
+                    "message_obj": msg_obj,
+                }
+            elif priority == existing_pr:
+                # when same priority, keep the LAST message text (user requested)
+                _OUT_PENDING[uid] = {
+                    "text": text,
+                    "priority": priority,
+                    "reply_to_id": reply_to_id,
+                    "message_obj": msg_obj,
+                }
+            else:
+                # new message lower priority than existing: drop it
+                pass
+
+    async def schedule_reply(uid: int, msg_obj: types.Message, text: str, priority: int = 1, reply_to_id: int = None):
+        """
+        Public scheduler: acquires the user lock and delegates to locked-path helper.
+        Use this when NOT already inside user's lock.
+        """
+        lock = _get_user_lock(uid)
+        async with lock:
+            await _schedule_reply_locked(uid, msg_obj, text, priority=priority, reply_to_id=reply_to_id)
+
+    # ---------- END helpers ----------
+
     # extract file info
     # NOTE: extract_file_info_from_message_new returns:
     # (file_type, file_id, file_text, from_chat_id, message_id, title_hint, preview_file_id, duration, file_size)
@@ -613,10 +723,13 @@ async def collect_content(message: types.Message, state: FSMContext, bot: Bot):
         album = db_match.get("album", "no-album")
         title = db_match.get("title", "untitled")
         lid = db_match.get("listing_id") or "unknown-id"
-        await message.reply(
+        text = (
             f"This exact file already exists in the listings database — skipping duplicate.\n"
             f"Listing ID: {lid}\nSeller (appid_2): {seller}\nAlbum: {album}\nTitle: {title}"
+            "\n Send more or send /done when finished."
         )
+        # priority 0 = duplication (high priority)
+        await schedule_reply(int(message.from_user.id), message, text, priority=0)
         return
 
     # 2) Fingerprint match — STRICT: only for recognized videos with both parts present
@@ -633,11 +746,14 @@ async def collect_content(message: types.Message, state: FSMContext, bot: Bot):
             album = db_fp_match.get("album", "no-album")
             title = db_fp_match.get("title", "untitled")
             lid = db_fp_match.get("listing_id") or "unknown-id"
-            await message.reply(
+            text = (
                 f"This video appears to already exist (matched by duration+size) — skipping duplicate.\n"
                 f"Listing ID: {lid}\nSeller (appid_2): {seller}\nAlbum: {album}\nTitle: {title}"
+                "\n Send more or send /done when finished."
             )
+            await schedule_reply(int(message.from_user.id), message, text, priority=0)
             return
+
     # -------------------------
     # 2) FSM-session dedupe (fast, O(1) checks)
     # -------------------------
@@ -646,13 +762,13 @@ async def collect_content(message: types.Message, state: FSMContext, bot: Bot):
 
     session_file_ids = { (it.get("file_id") or "").strip() for it in items if it.get("file_id") }
     if file_id and file_id in session_file_ids:
-        await message.reply("You already added this file in the current session. Skipping duplicate.")
+        await schedule_reply(int(message.from_user.id), message, "You already added this file in the current session. Skipping duplicate.\n Send more or send /done when finished.", priority=0)
         return
 
     # for non-forwarded uploaded videos: check session fingerprint to catch repeated uploads in same session
     session_fps = { _make_fp(it.get("duration"), it.get("file_size")) for it in items if (it.get("duration") and it.get("file_size")) }
     if not forwarded and file_type.lower() == "video" and incoming_fp and incoming_fp in session_fps:
-        await message.reply("You already uploaded a video with the same duration+size in this session. Skipping duplicate.")
+        await schedule_reply(int(message.from_user.id), message, "You already uploaded a video with the same duration+size in this session. Skipping duplicate.\n Send more or send /done when finished.", priority=0)
         return
 
     # -------------------------
@@ -704,10 +820,8 @@ async def collect_content(message: types.Message, state: FSMContext, bot: Bot):
         "file_size_readable": human_filesize(file_size) if file_size else "",
     }
 
-    # ---------- REPLACE from here (remove any earlier items.append(item)) ----------
     uid = int(message.from_user.id)
     lock = _get_user_lock(uid)
-    throttle_seconds = 1.0
 
     async with lock:
         # fresh state inside lock
@@ -720,8 +834,7 @@ async def collect_content(message: types.Message, state: FSMContext, bot: Bot):
             session_file_ids = { (it.get("file_id") or "").strip() for it in items if it.get("file_id") }
             if file_id in session_file_ids:
                 # already present in session, skip append and optionally notify minimally
-                await message.reply("Already added in this session — skipping duplicate.\n Send more or send /done when finished.")
-                # keep state unchanged
+                await _schedule_reply_locked(uid, message, "Already added in this session — skipping duplicate.\n Send more or send /done when finished.", priority=0)
                 return
 
         # append item once (inside lock)
@@ -737,7 +850,7 @@ async def collect_content(message: types.Message, state: FSMContext, bot: Bot):
         # persist updated items + pending_count (do not touch last_reply_ts yet)
         await state.update_data(items=items, pending_count=batch_count)
 
-        # decide to send/edit progress (throttled)
+        # decide to send/edit persistent progress (throttled)
         if now - last_ts >= throttle_seconds:
             total = len(items)
             start = max(1, total - batch_count + 1)
@@ -749,36 +862,30 @@ async def collect_content(message: types.Message, state: FSMContext, bot: Bot):
             # 1) Edit or create persistent progress message
             prog_chat = data.get("progress_msg_chat_id")
             prog_msg = data.get("progress_msg_id")
-            created_new_prog = False
             try:
                 if prog_chat and prog_msg:
                     # edit existing message (only show concise counts)
+                    # persistent progress is important -> use immediate edit and update last_reply_ts in FSM
                     await bot.edit_message_text(status_text, chat_id=int(prog_chat), message_id=int(prog_msg))
+                    await state.update_data(last_reply_ts=time.time(), pending_count=0)
                 else:
                     # when creating a new progress message include the /done prompt once
                     m = await message.reply(status_text + " Send more or send /done when finished.")
-                    await state.update_data(progress_msg_chat_id=int(m.chat.id), progress_msg_id=int(m.message_id))
-                    created_new_prog = True
+                    await state.update_data(progress_msg_chat_id=int(m.chat.id), progress_msg_id=int(m.message_id), last_reply_ts=time.time(), pending_count=0)
             except Exception as exc:
                 # fallback: try sending a new progress message
                 try:
                     m = await message.reply(status_text + " Send more or send /done when finished.")
-                    await state.update_data(progress_msg_chat_id=int(m.chat.id), progress_msg_id=int(m.message_id))
-                    created_new_prog = True
+                    await state.update_data(progress_msg_chat_id=int(m.chat.id), progress_msg_id=int(m.message_id), last_reply_ts=time.time(), pending_count=0)
                 except Exception as exc2:
                     print("[DBG] failed to send/edit progress message:", exc2)
 
-            # 2) Send tiny temporary reply near the latest message (for visibility), then schedule deletion
-            try:
-                temp = await message.reply(f"Stored {end}" + " Send more or send /done when finished.", reply_to_message_id=message.message_id)
-                # schedule deletion after short delay
-                asyncio.create_task(_delete_message_later(bot, int(temp.chat.id), int(temp.message_id), delay=1.5))
-            except Exception as exc:
-                # ignore but log
-                print("[DBG] temp reply or delete schedule failed:", exc)
-
-            # reset batch counter and update last reply ts (we just sent/edited progress)
-            await state.update_data(pending_count=0, last_reply_ts=now)
+        # 2) Send tiny temporary reply near the latest message (for visibility) -- but lowest priority (priority=2)
+        try:
+            # we are inside user lock here, so call the locked-path scheduler to avoid re-entrancy deadlock
+            await _schedule_reply_locked(uid, message, f"Stored {len(items)} Send more or send /done when finished.", priority=2, reply_to_id=message.message_id)
+        except Exception as exc:
+            print("[DBG] temp reply scheduling failed:", exc)
 
     # ---------- then extend in-process cache (unchanged) ----------
     try:
@@ -808,8 +915,6 @@ async def collect_content(message: types.Message, state: FSMContext, bot: Bot):
                 })
     except Exception as exc:
         print("[DBG] failed to extend _DB_VIDEO_INDEX with session item:", exc)
-    # ---------- END REPLACEMENT ----------
-
 
 async def cmd_cancel(message: types.Message, state: FSMContext):
     await state.clear()
