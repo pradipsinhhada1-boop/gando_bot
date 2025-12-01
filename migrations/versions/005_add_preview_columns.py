@@ -1,38 +1,41 @@
 """
-Safe aiosqlite migration to add preview-related columns to listings table if missing.
+PostgreSQL migration to add preview-related columns to listings table if missing.
 
 Adds:
- - from_chat_id_channel_preview  TEXT
- - message_id_channel_preview    TEXT
- - preview_upload_file_id        TEXT
+ - from_chat_id_channel_preview   BIGINT (Telegram chat ids are numeric)
+ - message_id_channel_preview     BIGINT
+ - preview_upload_file_id         TEXT
 
-Downgrade is a no-op because dropping columns in SQLite requires table recreation.
+Downgrade is a no-op (we do not drop columns in migrations).
 """
 
 async def upgrade(conn):
-    cur = await conn.execute("PRAGMA table_info(listings);")
-    rows = await cur.fetchall()
-    existing = [r[1] for r in rows]
+    # conn is asyncpg.Connection
+    rows = await conn.fetch("""
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_name = 'listings';
+    """)
+    existing = {r["column_name"] for r in rows}
 
     alters = []
     if "from_chat_id_channel_preview" not in existing:
-        alters.append("ALTER TABLE listings ADD COLUMN from_chat_id_channel_preview TEXT;")
+        alters.append("ALTER TABLE listings ADD COLUMN from_chat_id_channel_preview BIGINT;")
     if "message_id_channel_preview" not in existing:
-        alters.append("ALTER TABLE listings ADD COLUMN message_id_channel_preview TEXT;")
+        alters.append("ALTER TABLE listings ADD COLUMN message_id_channel_preview BIGINT;")
     if "preview_upload_file_id" not in existing:
         alters.append("ALTER TABLE listings ADD COLUMN preview_upload_file_id TEXT;")
 
     if not alters:
-        return
+        return  # nothing to do
 
     try:
         for sql in alters:
             await conn.execute(sql)
-        await conn.commit()
     except Exception as exc:
-        raise RuntimeError(f"Failed to add preview columns to listings: {exc}") from exc
+        raise RuntimeError(f"Failed to add preview-related columns: {exc}") from exc
 
 
 async def downgrade(conn):
-    # no-op: dropping columns in SQLite is non-trivial (requires table recreate)
+    # Not implemented (we do not drop columns in PG schema migrations)
     return

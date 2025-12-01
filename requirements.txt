@@ -1,0 +1,13 @@
+aiohttp
+aiohttp-socks
+aiogram
+asyncpg
+gspread
+google-auth
+google-api-python-client
+telethon
+PySocks
+psycopg2-binary
+python-dotenv
+pylint
+flake8

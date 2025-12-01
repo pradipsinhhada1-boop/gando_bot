@@ -387,7 +387,6 @@ async def cb_mylistings(query: types.CallbackQuery):
 
 
 async def register_handlers(dp, bot):
-
     # in-memory admin username for this bot instance (optional)
     ADMIN_USERNAME = "Eadnoth146"
     # /start
@@ -525,7 +524,6 @@ async def register_handlers(dp, bot):
                 )
             ]
         ]
-
         keyboard = types.InlineKeyboardMarkup(inline_keyboard=kb_rows)
         await message.reply(welcome, reply_markup=keyboard, parse_mode="HTML")
     

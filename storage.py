@@ -31,6 +31,32 @@ lock = asyncio.Lock()
 PG_DSN = os.environ.get("PG_DSN", "postgresql://gando_user:gando_pass@127.0.0.1:5432/gando")
 _pg_pool: Optional[asyncpg.Pool] = None
 
+# utils/dates.py
+from datetime import datetime, date, timezone
+from typing import Any
+
+def ensure_datetime(value: Any, assume_utc: bool = True) -> Any:
+    """
+    If value is a str (ISO format), convert to datetime.
+    If it's already datetime/date, return as-is.
+    Otherwise return value untouched (caller decides).
+    """
+    if isinstance(value, (datetime, date)):
+        return value
+    if isinstance(value, str):
+        # fromisoformat handles 'YYYY-MM-DDTHH:MM:SS[.ffffff][+HH:MM]'
+        try:
+            dt = datetime.fromisoformat(value)
+        except Exception:
+            # fallback for slightly different formats
+            dt = datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%f")
+        # make timezone-aware if DB column is timestamptz and we want UTC
+        if assume_utc and dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    return value
+
+
 async def get_pg_pool() -> asyncpg.Pool:
     global _pg_pool
     if _pg_pool is None:
@@ -47,21 +73,24 @@ async def init_db():
     async with pool.acquire() as conn:
         # simple check; no PRAGMA-equivalent required for Postgres
         await conn.execute("SELECT 1")
-
 # ------------------ read_users ------------------
 async def read_users() -> List[Dict[str, Any]]:
     """
     Return list of user dicts. Decimal fields converted to Decimal objects.
-    Returns the same shape as the old sqlite function.
+    Returns the same shape as the old sqlite function:
+      - numeric fields: Decimal
+      - text fields: non-empty strings
+      - registered_at: ISO string or "" when null
     """
     async with lock:
         pool = await get_pg_pool()
         async with pool.acquire() as conn:
             rows = await conn.fetch("SELECT * FROM users")
-            out = []
+            out: List[Dict[str, Any]] = []
             for r in rows:
                 u = dict(r)
-                # numeric normalization: asyncpg often returns Decimal for numeric, but ensure type
+
+                # numeric normalization
                 try:
                     u["coins"] = Decimal(u.get("coins") or "0")
                 except Exception:
@@ -82,23 +111,38 @@ async def read_users() -> List[Dict[str, Any]]:
                 u["role"] = u.get("role") or ""
                 u["desc"] = u.get("desc") or ""
 
-                # registered_at : convert datetime -> iso string if needed
+                # registered_at -> return ISO string (or empty string)
                 reg = u.get("registered_at")
-                if reg is None:
+                if reg in (None, ""):
                     u["registered_at"] = ""
-                elif isinstance(reg, (datetime, )):
+                elif isinstance(reg, datetime):
+                    # make tz-aware (assume UTC) and return isoformat
+                    if reg.tzinfo is None:
+                        reg = reg.replace(tzinfo=timezone.utc)
                     u["registered_at"] = reg.isoformat()
+                elif isinstance(reg, str):
+                    # try to parse; if parse fails return empty string
+                    try:
+                        dt = datetime.fromisoformat(reg)
+                    except Exception:
+                        u["registered_at"] = ""
+                    else:
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=timezone.utc)
+                        u["registered_at"] = dt.isoformat()
                 else:
-                    # already string
-                    u["registered_at"] = str(reg)
+                    u["registered_at"] = ""
 
                 out.append(u)
             return out
+
 
 async def write_users(users: List[Dict[str, Any]]):
     """
     Replace users table contents with provided list.
     (Transactional delete + re-insert. Use for full-table replace.)
+    - Ensures registered_at is inserted as datetime (or NULL).
+    - Numeric fields coerced to Decimal.
     """
     async with lock:
         pool = await get_pg_pool()
@@ -116,13 +160,14 @@ async def write_users(users: List[Dict[str, Any]]):
 
                 batch = []
                 for u in users:
-                    uid = u.get("user_id", "")
                     # user_id column is bigint: try to convert or use as-is if not numeric
+                    uid = u.get("user_id", "")
                     try:
                         uid_param = int(uid)
                     except Exception:
                         uid_param = str(uid)
 
+                    # coins / totals -> Decimal
                     coins_val = u.get("coins", Decimal("0"))
                     if not isinstance(coins_val, Decimal):
                         try:
@@ -144,23 +189,17 @@ async def write_users(users: List[Dict[str, Any]]):
                         except Exception:
                             total_earned = Decimal("0")
 
-                    registered = u.get("registered_at") or ""
-
-                    # 🔧 THIS PART IS THE IMPORTANT FIX
-                    if isinstance(registered, datetime):
-                        reg_param = registered
-                    elif isinstance(registered, str) and registered != "":
-                        # try to parse ISO string back to datetime
+                    # registered_at may be datetime, ISO string, or empty; convert -> datetime or None
+                    registered_raw = u.get("registered_at")
+                    if isinstance(registered_raw, datetime):
+                        reg_param = registered_raw if registered_raw.tzinfo is not None else registered_raw.replace(tzinfo=timezone.utc)
+                    elif isinstance(registered_raw, str) and registered_raw.strip():
                         try:
-                            dt = datetime.fromisoformat(registered)
-                            if dt.tzinfo is None:
-                                dt = dt.replace(tzinfo=timezone.utc)
-                            reg_param = dt
+                            dt = datetime.fromisoformat(registered_raw.strip())
                         except Exception:
-                            # if parsing fails, you can either:
-                            # - set None (safer), or
-                            # - keep string (but asyncpg will error)
                             reg_param = None
+                        else:
+                            reg_param = dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
                     else:
                         reg_param = None
 
@@ -174,16 +213,19 @@ async def write_users(users: List[Dict[str, Any]]):
                         total_spent,
                         total_earned,
                         u.get("desc", "") or "",
-                        reg_param,
+                        reg_param,   # datetime or None
                     ))
 
-                await conn.executemany(insert_sql, batch)
+                # single executemany for whole batch
+                if batch:
+                    await conn.executemany(insert_sql, batch)
 
 # ------------------ upsert_user ------------------
+
 async def upsert_user(user_id, username=None, role=None, coins=None, desc=None, ensure_appid1=True) -> Dict[str, Any]:
     """
     Create or update a user row by Telegram user_id (Postgres + asyncpg).
-    Returns the user dict after write (with Decimal fields normalized).
+    Returns the user dict after write (with Decimal fields normalized and registered_at as ISO string).
     """
     async with lock:
         pool = await get_pg_pool()
@@ -214,7 +256,8 @@ async def upsert_user(user_id, username=None, role=None, coins=None, desc=None, 
                 else:
                     new_appid1 = ""
 
-                # construct new user
+                # construct new user (registered_at as datetime, not string)
+                now_dt = datetime.utcnow().replace(tzinfo=timezone.utc)
                 new_user = {
                     "user_id": user_id_param,
                     "username": username or "",
@@ -225,10 +268,10 @@ async def upsert_user(user_id, username=None, role=None, coins=None, desc=None, 
                     "total_spent": Decimal("0"),
                     "total_earned": Decimal("0"),
                     "desc": desc or "",
-                    "registered_at": datetime.utcnow().isoformat(),
+                    "registered_at": now_dt,   # datetime object for DB
                 }
 
-                # insert
+                # insert (pass datetime object, not iso string)
                 await conn.execute(
                     """
                     INSERT INTO users (user_id, username, role, coins, appid_1, appid_2, total_spent, total_earned, "desc", registered_at)
@@ -246,15 +289,24 @@ async def upsert_user(user_id, username=None, role=None, coins=None, desc=None, 
                     new_user["registered_at"],
                 )
 
-                # return formatted dict (like old function)
+                # return formatted dict (registered_at as iso string to keep old behavior)
                 out = new_user.copy()
-                # ensure types: coins/total_* are Decimal, registered_at is string
-                out["registered_at"] = out["registered_at"]
+                out["registered_at"] = out["registered_at"].isoformat() if out["registered_at"] else ""
+                # ensure string fields
+                out["appid_1"] = out.get("appid_1") or ""
+                out["appid_2"] = out.get("appid_2") or ""
+                out["username"] = out.get("username") or ""
+                out["role"] = out.get("role") or ""
+                out["desc"] = out.get("desc") or ""
+                out["coins"] = Decimal(str(out.get("coins") or "0"))
+                out["total_spent"] = Decimal(str(out.get("total_spent") or "0"))
+                out["total_earned"] = Decimal(str(out.get("total_earned") or "0"))
                 return out
 
-            # existing user -> update provided fields
+            # existing user -> work with the fetched row
             u = dict(row)
-            # normalize Decimal fields
+
+            # normalize Decimal fields (from DB)
             try:
                 u["coins"] = Decimal(u.get("coins") or "0")
             except Exception:
@@ -268,7 +320,7 @@ async def upsert_user(user_id, username=None, role=None, coins=None, desc=None, 
             except Exception:
                 u["total_earned"] = Decimal("0")
 
-            # apply updates
+            # apply updates to local dict
             if username is not None:
                 u["username"] = username
             if role is not None:
@@ -292,29 +344,49 @@ async def upsert_user(user_id, username=None, role=None, coins=None, desc=None, 
                     idx = len(existing_appids) + 1
                     u["appid_1"] = f"UAA{idx:04d}"
 
-            # persist updates
-            await conn.execute(
-                """
-                UPDATE users
-                SET username = $1, role = $2, coins = $3, "desc" = $4, appid_1 = $5
-                WHERE user_id = $6
-                """,
-                u.get("username") or "",
-                u.get("role") or "",
-                u.get("coins") or Decimal("0"),
-                u.get("desc") or "",
-                u.get("appid_1") or "",
-                user_id_param,
-            )
+            # Build a minimal UPDATE statement: only update fields that were actually passed or generated
+            update_cols = []
+            update_params = []
+            param_index = 1
 
-            # normalize values to return (registered_at -> iso string)
+            # Candidate columns we may update
+            if username is not None:
+                update_cols.append(f'username = ${param_index}'); update_params.append(u.get("username") or ""); param_index += 1
+            if role is not None:
+                update_cols.append(f'role = ${param_index}'); update_params.append(u.get("role") or ""); param_index += 1
+            if coins is not None:
+                update_cols.append(f'coins = ${param_index}'); update_params.append(u.get("coins") or Decimal("0")); param_index += 1
+            if desc is not None:
+                update_cols.append(f'"desc" = ${param_index}'); update_params.append(u.get("desc") or ""); param_index += 1
+            # If appid_1 was generated here (only when it was absent initially), update it
+            # We check that the DB value was empty (row['appid_1'] was falsy) and u['appid_1'] now has a value
+            if (not row.get("appid_1")) and u.get("appid_1"):
+                update_cols.append(f'appid_1 = ${param_index}'); update_params.append(u.get("appid_1") or ""); param_index += 1
+
+            # If there is something to update, execute a targeted UPDATE
+            if update_cols:
+                where_index = param_index
+                sql = f"""
+                    UPDATE users
+                    SET {', '.join(update_cols)}
+                    WHERE user_id = ${where_index}
+                """
+                # add user_id as last param
+                update_params.append(user_id_param)
+                await conn.execute(sql, *update_params)
+
+            # Normalize registered_at for return (DB returns datetime for timestamptz)
             reg = u.get("registered_at")
             if isinstance(reg, datetime):
+                # return iso string (old behavior) — keep tz if present, otherwise assume UTC
+                if reg.tzinfo is None:
+                    reg = reg.replace(tzinfo=timezone.utc)
                 u["registered_at"] = reg.isoformat()
             else:
+                # If DB returned None or empty, keep empty string
                 u["registered_at"] = reg or ""
 
-            # ensure types consistent with old behavior
+            # ensure types consistent with old behavior for return value
             u["appid_1"] = u.get("appid_1") or ""
             u["appid_2"] = u.get("appid_2") or ""
             u["username"] = u.get("username") or ""
@@ -551,37 +623,14 @@ def _next_appid(prefix, existing_appids):
                     maxn = n
     return f"{prefix}{(maxn+1):04d}"
 
-
-# --- assign appid_2 for a user (kind='buyer' or 'seller') ---
-async def assign_appid2_for_user(telegram_id, kind="buyer"):
-    users = await read_users()
-    # find user
-    for u in users:
-        if u["user_id"] == str(telegram_id):
-            if u.get("appid_2"):
-                return u["appid_2"]
-            # collect existing appid_2 values
-            prefix = "BAA" if kind == "buyer" else "SAA"
-            existing = [x.get("appid_2") or "" for x in users]
-            new_appid = _next_appid(prefix, existing)
-            u["appid_2"] = new_appid
-            await write_users(users)
-            return new_appid
-    return None
-
-# expects:
-# DB_PATH (Path or str), lock (asyncio.Lock),
-# helper functions: upsert_user, get_user_by_appid, assign_appid2_for_user, next_album_seq
-# and table `listings` exists (see migration script)
-
-# -------------------------
-# READ LISTINGS (all)
-# -------------------------
 # -------------------------
 # LISTINGS (Postgres / asyncpg)
 # -------------------------
 
-async def read_listings():
+# -------------------------
+# READ LISTINGS
+# -------------------------
+async def read_listings() -> List[Dict[str, Any]]:
     """
     Return a list of listing dicts (same keys as CSV-based version).
     price is Decimal. Mirrors previous CSV/SQLite behavior.
@@ -616,19 +665,30 @@ async def read_listings():
 
                     # preview + user/channel id columns - normalize to strings or ""
                     row["preview_file_id"] = row.get("preview_file_id") or ""
-                    row["from_chat_id_user"] = str(row.get("from_chat_id_user") or row.get("from_chat_id") or "") 
+                    row["from_chat_id_user"] = str(row.get("from_chat_id_user") or row.get("from_chat_id") or "")
                     row["message_id_user"] = str(row.get("message_id_user") or row.get("message_id") or "")
                     row["from_chat_id_channel"] = str(row.get("from_chat_id_channel") or "")
                     row["message_id_channel"] = str(row.get("message_id_channel") or "")
 
                     # created_at -> iso string or empty
                     created = row.get("created_at")
-                    if created is None:
+                    if created in (None, ""):
                         row["created_at"] = ""
                     elif isinstance(created, datetime):
+                        if created.tzinfo is None:
+                            created = created.replace(tzinfo=timezone.utc)
                         row["created_at"] = created.isoformat()
+                    elif isinstance(created, str):
+                        try:
+                            dt = datetime.fromisoformat(created)
+                        except Exception:
+                            row["created_at"] = ""
+                        else:
+                            if dt.tzinfo is None:
+                                dt = dt.replace(tzinfo=timezone.utc)
+                            row["created_at"] = dt.isoformat()
                     else:
-                        row["created_at"] = str(created)
+                        row["created_at"] = ""
 
                     row["status"] = row.get("status") or "pending"
 
@@ -642,6 +702,12 @@ async def read_listings():
                     except Exception:
                         row["file_size"] = None
 
+                    # album_seq normalization
+                    try:
+                        row["album_seq"] = int(row["album_seq"]) if row.get("album_seq") not in (None, "", "NULL") else None
+                    except Exception:
+                        row["album_seq"] = None
+
                     res.append(row)
                 return res
         except Exception:
@@ -650,115 +716,231 @@ async def read_listings():
 
 
 # -------------------------
-# WRITE LISTINGS (replace all)
+# WRITE LISTINGS (delta sync, cheaper)
 # -------------------------
-async def write_listings(listings):
+async def write_listings(listings: List[Dict[str, Any]]):
     """
-    Replace entire listings table contents with provided list.
-    Transactional delete + batch insert.
+    Efficient replacement for full-table rewrite:
+      - INSERT new rows
+      - UPDATE rows that changed
+      - DELETE rows missing from the provided list
+    This preserves the 'table equals provided list' semantics while avoiding full rewrite.
     """
     async with lock:
         pool = await get_pg_pool()
-        insert_sql = """
-            INSERT INTO listings (
-                listing_id, seller_id, appid_1, appid_2, title, album, price,
-                file_id, preview_file_id, file_type, file_text, from_chat_id_user, message_id_user,
-                from_chat_id_channel, message_id_channel, created_at, status, album_seq, duration, file_size
-            ) VALUES (
-                $1,$2,$3,$4,$5,$6,$7,
-                $8,$9,$10,$11,$12,$13,
-                $14,$15,$16,$17,$18,$19,$20
-            )
-        """
+
+        # Helper: normalize incoming record to canonical types for comparison
+        def _norm_incoming(l: Dict[str, Any]) -> Dict[str, Any]:
+            out: Dict[str, Any] = {}
+            out["listing_id"] = str(l.get("listing_id") or str(uuid.uuid4())[:8])
+            # seller_id as int or None
+            try:
+                out["seller_id"] = int(l.get("seller_id")) if str(l.get("seller_id") or "").strip().isdigit() else None
+            except Exception:
+                out["seller_id"] = None
+            out["appid_1"] = l.get("appid_1") or ""
+            out["appid_2"] = l.get("appid_2") or ""
+            out["title"] = l.get("title") or ""
+            out["album"] = l.get("album") or ""
+            # price as Decimal
+            try:
+                out["price"] = Decimal(l.get("price") or "0")
+            except Exception:
+                out["price"] = Decimal("0")
+            out["file_id"] = l.get("file_id") or ""
+            out["preview_file_id"] = l.get("preview_file_id") or ""
+            out["file_type"] = l.get("file_type") or ""
+            out["file_text"] = l.get("file_text") or ""
+            # ids -> int or None
+            def _int_or_none(v):
+                try:
+                    return int(v) if v not in (None, "", "NULL") and str(v).strip().lstrip("-").isdigit() else None
+                except Exception:
+                    return None
+            out["from_chat_id_user"] = _int_or_none(l.get("from_chat_id_user") or l.get("from_chat_id"))
+            out["message_id_user"] = _int_or_none(l.get("message_id_user") or l.get("message_id"))
+            out["from_chat_id_channel"] = _int_or_none(l.get("from_chat_id_channel"))
+            out["message_id_channel"] = _int_or_none(l.get("message_id_channel"))
+            # created_at -> datetime or None
+            created_at_raw = l.get("created_at")
+            if isinstance(created_at_raw, datetime):
+                out["created_at"] = created_at_raw if created_at_raw.tzinfo is not None else created_at_raw.replace(tzinfo=timezone.utc)
+            elif isinstance(created_at_raw, str) and created_at_raw.strip():
+                try:
+                    dt = datetime.fromisoformat(created_at_raw.strip())
+                except Exception:
+                    out["created_at"] = None
+                else:
+                    out["created_at"] = dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+            else:
+                out["created_at"] = None
+            out["status"] = l.get("status") or "pending"
+            try:
+                out["album_seq"] = int(l.get("album_seq")) if l.get("album_seq") not in (None, "", "NULL") else None
+            except Exception:
+                out["album_seq"] = None
+            try:
+                out["duration"] = int(l.get("duration")) if l.get("duration") not in (None, "", "NULL") else None
+            except Exception:
+                out["duration"] = None
+            try:
+                out["file_size"] = int(l.get("file_size")) if l.get("file_size") not in (None, "", "NULL") else None
+            except Exception:
+                out["file_size"] = None
+            return out
+
+        # build incoming map keyed by listing_id
+        incoming_map: Dict[str, Dict[str, Any]] = {}
+        for l in listings or []:
+            norm = _norm_incoming(l)
+            incoming_map[norm["listing_id"]] = norm
+
         async with pool.acquire() as conn:
-            async with conn.transaction():
-                await conn.execute("DELETE FROM listings")
-                if not listings:
-                    return
-                batch = []
-                for l in listings:
-                    # seller_id: convert to int or None
-                    try:
-                        seller_param = int(l.get("seller_id")) if str(l.get("seller_id") or "").isdigit() else None
-                    except Exception:
-                        seller_param = None
+            # fetch all existing rows once and normalize
+            rows = await conn.fetch("SELECT * FROM listings")
+            existing_map: Dict[str, Dict[str, Any]] = {}
+            for r in rows:
+                row = dict(r)
+                lid = str(row.get("listing_id") or "")
+                try:
+                    seller_val = int(row.get("seller_id")) if row.get("seller_id") not in (None, "") else None
+                except Exception:
+                    seller_val = None
+                # created_at from DB will be datetime or None
+                created_db = row.get("created_at")
+                if isinstance(created_db, datetime) and created_db.tzinfo is None:
+                    created_db = created_db.replace(tzinfo=timezone.utc)
+                try:
+                    price_val = Decimal(row.get("price") or "0")
+                except Exception:
+                    price_val = Decimal("0")
+                existing_map[lid] = {
+                    "listing_id": lid,
+                    "seller_id": seller_val,
+                    "appid_1": row.get("appid_1") or "",
+                    "appid_2": row.get("appid_2") or "",
+                    "title": row.get("title") or "",
+                    "album": row.get("album") or "",
+                    "price": price_val,
+                    "file_id": row.get("file_id") or "",
+                    "preview_file_id": row.get("preview_file_id") or "",
+                    "file_type": row.get("file_type") or "",
+                    "file_text": row.get("file_text") or "",
+                    "from_chat_id_user": int(row.get("from_chat_id_user")) if row.get("from_chat_id_user") not in (None, "") else None,
+                    "message_id_user": int(row.get("message_id_user")) if row.get("message_id_user") not in (None, "") else None,
+                    "from_chat_id_channel": int(row.get("from_chat_id_channel")) if row.get("from_chat_id_channel") not in (None, "") else None,
+                    "message_id_channel": int(row.get("message_id_channel")) if row.get("message_id_channel") not in (None, "") else None,
+                    "created_at": created_db,
+                    "status": row.get("status") or "pending",
+                    "album_seq": int(row.get("album_seq")) if row.get("album_seq") not in (None, "", "NULL") else None,
+                    "duration": int(row.get("duration")) if row.get("duration") not in (None, "", "NULL") else None,
+                    "file_size": int(row.get("file_size")) if row.get("file_size") not in (None, "", "NULL") else None,
+                }
 
-                    # price -> Decimal
-                    price_val = l.get("price", "0")
-                    if not isinstance(price_val, Decimal):
-                        try:
-                            price_val = Decimal(str(price_val))
-                        except Exception:
-                            price_val = Decimal("0")
+            incoming_ids = set(incoming_map.keys())
+            existing_ids = set(existing_map.keys())
 
-                    created_at = l.get("created_at") or ""
-                    if isinstance(created_at, datetime):
-                        created_param = created_at
+            to_insert = incoming_ids - existing_ids
+            to_update = incoming_ids & existing_ids
+            to_delete = existing_ids - incoming_ids
+
+            insert_batch = []
+            for lid in to_insert:
+                inc = incoming_map[lid]
+                insert_batch.append((
+                    inc["listing_id"],
+                    inc["seller_id"],
+                    inc["appid_1"],
+                    inc["appid_2"],
+                    inc["title"],
+                    inc["album"],
+                    inc["price"],
+                    inc["file_id"],
+                    inc["preview_file_id"],
+                    inc["file_type"],
+                    inc["file_text"],
+                    inc["from_chat_id_user"],
+                    inc["message_id_user"],
+                    inc["from_chat_id_channel"],
+                    inc["message_id_channel"],
+                    inc["created_at"],
+                    inc["status"],
+                    inc["album_seq"],
+                    inc["duration"],
+                    inc["file_size"],
+                ))
+
+            # Do bulk insert
+            insert_sql = """
+                INSERT INTO listings (
+                    listing_id, seller_id, appid_1, appid_2, title, album, price,
+                    file_id, preview_file_id, file_type, file_text, from_chat_id_user, message_id_user,
+                    from_chat_id_channel, message_id_channel, created_at, status, album_seq, duration, file_size
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+            """
+            if insert_batch:
+                await conn.executemany(insert_sql, insert_batch)
+
+            # Update changed rows: compare normalized values, then issue updates only for differing fields
+            for lid in to_update:
+                inc = incoming_map[lid]
+                db = existing_map.get(lid)
+                if not db:
+                    continue
+                # determine changed fields
+                changes: Dict[str, Any] = {}
+                # compare field-by-field; Decimal and datetime comparisons handled carefully
+                cmp_fields = [
+                    "seller_id","appid_1","appid_2","title","album","price","file_id","preview_file_id",
+                    "file_type","file_text","from_chat_id_user","message_id_user","from_chat_id_channel",
+                    "message_id_channel","created_at","status","album_seq","duration","file_size"
+                ]
+                for k in cmp_fields:
+                    a = db.get(k)
+                    b = inc.get(k)
+                    if isinstance(a, Decimal) and isinstance(b, Decimal):
+                        if a != b:
+                            changes[k] = b
+                    elif isinstance(a, datetime) or isinstance(b, datetime):
+                        # normalize to iso for comparison (None handled)
+                        a_iso = a.isoformat() if isinstance(a, datetime) else None
+                        b_iso = b.isoformat() if isinstance(b, datetime) else None
+                        if a_iso != b_iso:
+                            changes[k] = b
                     else:
-                        # try to parse or pass string (Postgres will try casting). Safer: None if empty.
-                        if created_at:
-                            try:
-                                # try iso parsing
-                                created_param = datetime.fromisoformat(str(created_at))
-                            except Exception:
-                                created_param = None
-                        else:
-                            created_param = None
+                        # simple equality; convert None/"" differences intentionally
+                        if a != b:
+                            changes[k] = b
 
-                    duration_val = None
-                    try:
-                        duration_val = int(l.get("duration")) if l.get("duration") not in (None, "") else None
-                    except Exception:
-                        duration_val = None
-                    file_size_val = None
-                    try:
-                        file_size_val = int(l.get("file_size")) if l.get("file_size") not in (None, "") else None
-                    except Exception:
-                        file_size_val = None
+                if changes:
+                    # reuse update_listing_by_id which already contains coercion logic
+                    await update_listing_by_id(lid, **changes)
 
-                    batch.append((
-                        l.get("listing_id") or "",
-                        seller_param,
-                        l.get("appid_1") or "",
-                        l.get("appid_2") or "",
-                        l.get("title") or "",
-                        l.get("album") or "",
-                        price_val,
-                        l.get("file_id") or "",
-                        l.get("preview_file_id") or "",
-                        l.get("file_type") or "",
-                        l.get("file_text") or "",
-                        int(l.get("from_chat_id_user")) if l.get("from_chat_id_user") not in (None, "") else None,
-                        int(l.get("message_id_user")) if l.get("message_id_user") not in (None, "") else None,
-                        int(l.get("from_chat_id_channel")) if l.get("from_chat_id_channel") not in (None, "") else None,
-                        int(l.get("message_id_channel")) if l.get("message_id_channel") not in (None, "") else None,
-                        created_param,
-                        l.get("status") or "pending",
-                        l.get("album_seq"),
-                        duration_val,
-                        file_size_val,
-                    ))
-                # executemany
-                await conn.executemany(insert_sql, batch)
+            # Delete rows that are not present in incoming list (to preserve "replace all" semantics)
+            if to_delete:
+                # executemany delete
+                delete_args = [(did,) for did in to_delete]
+                await conn.executemany("DELETE FROM listings WHERE listing_id = $1", delete_args)
 
 
 # -------------------------
 # UPDATE SINGLE LISTING
 # -------------------------
-async def update_listing_by_id(listing_id, **fields):
+async def update_listing_by_id(listing_id: str, **fields) -> bool:
     """
     Update a single listing row using SQL. Returns True if row changed.
     Uses RETURNING for reliable feedback.
+    Accepts same field names as columns. Handles type coercion for price, durations, ids, created_at.
     """
     if not fields:
         return False
 
     async with lock:
         pool = await get_pg_pool()
-        # build SET clauses and values with type handling
         set_clauses = []
         values = []
         idx = 1
+
         for k, v in fields.items():
             if k == "price":
                 try:
@@ -766,18 +948,31 @@ async def update_listing_by_id(listing_id, **fields):
                 except Exception:
                     val = Decimal("0")
                 values.append(val)
-            elif k in ("duration", "file_size"):
+            elif k in ("duration", "file_size", "album_seq"):
                 try:
                     values.append(int(v) if v is not None and v != "" else None)
                 except Exception:
                     values.append(None)
-            elif k in ("from_chat_id_user", "message_id_user", "from_chat_id_channel", "message_id_channel"):
+            elif k in ("from_chat_id_user", "message_id_user", "from_chat_id_channel", "message_id_channel", "seller_id"):
                 try:
                     values.append(int(v) if v is not None and v != "" else None)
                 except Exception:
+                    values.append(None)
+            elif k == "created_at":
+                if isinstance(v, datetime):
+                    values.append(v if v.tzinfo is not None else v.replace(tzinfo=timezone.utc))
+                elif isinstance(v, str) and v.strip():
+                    try:
+                        dt = datetime.fromisoformat(v.strip())
+                    except Exception:
+                        values.append(None)
+                    else:
+                        values.append(dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc))
+                else:
                     values.append(None)
             else:
                 values.append(v)
+
             set_clauses.append(f"{k} = ${idx}")
             idx += 1
 
@@ -898,9 +1093,7 @@ async def add_listing(
                 int(duration) if duration not in (None, "") else None,
                 int(file_size) if file_size not in (None, "") else None,
             )
-
     return lid
-
 
 # -------------------------
 # next_album_seq

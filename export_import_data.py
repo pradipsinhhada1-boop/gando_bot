@@ -10,11 +10,14 @@ from pathlib import Path
 from datetime import datetime
 from decimal import Decimal
 from typing import List, Dict, Iterable, Tuple, Any, Optional
+from google.auth.transport.requests import Request
 
 import gspread
-from google.oauth2.service_account import Credentials
+from google.oauth2.credentials import Credentials as UserCredentials
+from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseUpload
+
 
 from aiogram import Bot, Dispatcher, types
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -22,7 +25,9 @@ from aiogram.fsm.storage.memory import MemoryStorage
 # ---------------- CONFIG ----------------
 DATA_DIR = "gando"
 DB_PATH = Path(DATA_DIR) / "gando.db"   # kept for backup usage in import_all_from_sheets_or_drive
-SERVICE_ACCOUNT_FILE = Path("data") / "google_cred.json"
+TOKEN_FILE = Path("data") / "token.json"
+CLIENT_SECRET_FILE = Path("data") / "client_secret.json"
+
 
 # Either the URL or spreadsheet id; if None the script will create a new sheet on export
 SPREADSHEET_ID_OR_URL = "https://docs.google.com/spreadsheets/d/18ndaMfEEGfiSPaBKp55iJYABY_mgi5miM4TrIhyHv_Q/edit"
@@ -31,7 +36,7 @@ SPREADSHEET_ID_OR_URL = "https://docs.google.com/spreadsheets/d/18ndaMfEEGfiSPaB
 ADMIN_IDS = {6539107741}  # <- replace/add your admin ids
 
 # thresholds
-SHEET_ROW_LIMIT = 10000   # above this, fallback to CSV+Drive upload
+SHEET_ROW_LIMIT = 1000000   # above this, fallback to CSV+Drive upload
 
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -268,15 +273,36 @@ async def replace_table_rows(table_name: str, cols, rows):
                     await conn.executemany(insert_sql, batch)
 
 # ---------------- Google creds / clients ----------------
-def creds_from_sa_file():
-    return Credentials.from_service_account_file(str(SERVICE_ACCOUNT_FILE), scopes=SCOPES)
+def creds_from_oauth():
+    """
+    Load user OAuth credentials from token.json if available,
+    otherwise run browser flow using client_secret.json and save token.
+    """
+    creds = None
+    if TOKEN_FILE.exists():
+        creds = UserCredentials.from_authorized_user_file(str(TOKEN_FILE), SCOPES)
+
+    # If no valid creds (or expired without refresh token), run flow
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())  # optional if you import google.auth.transport.requests.Request
+        else:
+            flow = InstalledAppFlow.from_client_secrets_file(
+                str(CLIENT_SECRET_FILE),
+                SCOPES,
+            )
+            creds = flow.run_local_server(port=0)
+        # Save the credentials for next runs
+        with open(TOKEN_FILE, "w") as f:
+            f.write(creds.to_json())
+    return creds
 
 def get_gspread_client():
-    creds = creds_from_sa_file()
+    creds = creds_from_oauth()
     return gspread.authorize(creds)
 
 def get_drive_service():
-    creds = creds_from_sa_file()
+    creds = creds_from_oauth()
     return build("drive", "v3", credentials=creds)
 
 # ---------------- Utilities ----------------

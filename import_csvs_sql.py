@@ -1,18 +1,24 @@
+import os
+from pathlib import Path
+
 import psycopg2
 
-DB = dict(
-    host="127.0.0.1",
-    dbname="gando",
-    user="gando_user",
-    password="gando_pass",
-    port=5432,
+# Use env var if provided, else default DSN
+PG_DSN = os.environ.get(
+    "PG_DSN",
+    "postgresql://gando_user:gando_pass@127.0.0.1:5432/gando",
 )
 
+# Base directory where CSV files live.
+# This assumes: project_root/gando/users.csv etc.
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "gando"
+
 CSV = {
-    "users":    r"C:\Users\pradi\Desktop\pyworkspace\gando\users.csv",
-    "listings": r"C:\Users\pradi\Desktop\pyworkspace\gando\listings.csv",
-    "ledger":   r"C:\Users\pradi\Desktop\pyworkspace\gando\ledger.csv",
-    "requests": r"C:\Users\pradi\Desktop\pyworkspace\gando\requests.csv",
+    "users":    DATA_DIR / "users.csv",
+    "listings": DATA_DIR / "listings.csv",
+    "ledger":   DATA_DIR / "ledger.csv",
+    "requests": DATA_DIR / "requests.csv",
 }
 
 COPY = {
@@ -56,14 +62,20 @@ COPY = {
     """,
 }
 
-def import_table(name, cur):
+
+def import_table(name: str, cur) -> None:
     path = CSV[name]
+    if not path.exists():
+        raise FileNotFoundError(f"CSV file for '{name}' not found: {path}")
+
     print(f"Importing {name} from {path}")
-    with open(path, "r", encoding="utf-8") as f:
+    with path.open("r", encoding="utf-8") as f:
         cur.copy_expert(COPY[name], f)
 
+
 if __name__ == "__main__":
-    with psycopg2.connect(**DB) as conn:
+    print(f"Connecting to PostgreSQL via DSN: {PG_DSN}")
+    with psycopg2.connect(PG_DSN) as conn:
         with conn.cursor() as cur:
             for t in ("users", "listings", "ledger", "requests"):
                 import_table(t, cur)

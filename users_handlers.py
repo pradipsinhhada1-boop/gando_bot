@@ -22,8 +22,6 @@ import traceback
 import asyncpg
 from pathlib import Path
 import asyncio
-DATA_DIR = "gando"
-DB_PATH = Path(DATA_DIR) / "gando.db"   # must match migration output
 lock = asyncio.Lock()
 from config import STORAGE_CHANNEL_ID
 ARCHIVE_CHANNEL_ID = STORAGE_CHANNEL_ID
@@ -137,18 +135,45 @@ async def get_pg_pool():
             max_size=5,
         )
     return _pg_pool
-
 async def append_request_row(
     from_user_id: str,
     from_appid: str,
     to_user_id: str,
     archived_msg_id: str,
-    ist_iso: str,
+    ist_time: Any,   # accept datetime or str (we'll normalize)
 ):
     """
-    Insert a single request row into the requests table (PostgreSQL).
-    Equivalent behavior to old CSV append / SQLite insert.
+    Insert a single request row into the requests table (Postgres).
+    ist_time should be a datetime or an ISO string; we convert to a tz-aware datetime or None.
     """
+    # normalize id fields to integers or None
+    def _to_int_or_none(x: Optional[str]) -> Optional[int]:
+        try:
+            if x is None:
+                return None
+            s = str(x).strip()
+            return int(s) if s != "" else None
+        except Exception:
+            return None
+
+    from_uid = _to_int_or_none(from_user_id)
+    to_uid = _to_int_or_none(to_user_id)
+    archived_msg_id_int = _to_int_or_none(archived_msg_id)
+
+    # normalize ist_time -> datetime or None
+    ist_dt: Optional[datetime]
+    if isinstance(ist_time, datetime):
+        ist_dt = ist_time if ist_time.tzinfo is not None else ist_time.replace(tzinfo=TIMEZONE)
+    elif isinstance(ist_time, str) and ist_time.strip():
+        try:
+            dt = datetime.fromisoformat(ist_time.strip())
+        except Exception:
+            ist_dt = None
+        else:
+            ist_dt = dt if dt.tzinfo is not None else dt.replace(tzinfo=TIMEZONE)
+    else:
+        ist_dt = None
+
     async with lock:
         pool = await get_pg_pool()
         async with pool.acquire() as conn:
@@ -158,11 +183,11 @@ async def append_request_row(
                     (from_user_id, from_appid, to_user_id, archived_message_id, ist_time)
                 VALUES ($1, $2, $3, $4, $5)
                 """,
-                int(from_user_id),                         # bigint
-                str(from_appid or ""),                     # text
-                int(to_user_id),                           # bigint
-                int(archived_msg_id) if archived_msg_id else None,  # bigint or NULL
-                ist_iso,                                   # timestamptz (Postgres will cast from text/ISO)
+                from_uid,                     # bigint or NULL
+                str(from_appid or ""),        # text
+                to_uid,                       # bigint or NULL
+                archived_msg_id_int,          # bigint or NULL
+                ist_dt,                       # datetime (tz-aware) or None -> asyncpg handles timestamptz
             )
 
 # helper: defensive msg_id extractor (copied_msg may be Message or MessageId or int)
@@ -391,13 +416,6 @@ async def cb_request_start(query: types.CallbackQuery, state: FSMContext):
     except Exception:
         to_user_id = None
 
-    # fallback: numeric telegram id
-    if to_user_id is None:
-        try:
-            to_user_id = int(to_appid)
-        except Exception:
-            to_user_id = None
-
     if not to_user_id:
         await query.message.reply("Could not resolve target user. Aborting.")
         return
@@ -468,19 +486,27 @@ async def handle_request_message(message: types.Message, state: FSMContext, bot:
                 await bot.copy_message(chat_id=int(to_user_id), from_chat_id=message.chat.id, message_id=message.message_id)
             delivered = True
     except Exception as exc:
-        print("Warning: deliver to target failed:", exc)
+        err_text = str(exc)
+
+        if "bot was blocked" in err_text.lower() or "forbidden" in err_text.lower():
+            # specific handling
+            await message.reply(f"Deliver failed: bot has blocked the bot (user id: {to_user_id})")
+        else:
+            await message.reply(f"Deliver to target failed: {err_text}")
         delivered = False
 
-    # 3) Append to requests.csv with IST time
-    ist_now = datetime.now(TIMEZONE).isoformat()
-# later inside handler where you previously did append_request_row(...)
+    # 3) Append to requests.csv with IST time (use tz-aware datetime, not ISO string)
+    ist_now = datetime.now(TIMEZONE)   # tz-aware datetime object
+
+    # schedule background write with the datetime object, not iso string
     asyncio.create_task(_bg_wrapper(append_request_row(
         from_user_id=str(from_user_id),
         from_appid=str(from_appid or ""),
         to_user_id=str(to_user_id),
-        archived_msg_id=str(archived_msg_id),
-        ist_iso=ist_now
+        archived_msg_id=str(archived_msg_id or ""),
+        ist_time=ist_now,   # pass datetime (not string)
     )))
+
     # 4) reply to sender and clear state
     if delivered:
         await message.reply("Your request was sent and archived.")

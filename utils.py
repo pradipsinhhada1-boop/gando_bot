@@ -77,6 +77,25 @@ import os
 
 # Assumes THUMB_DIR, STORAGE_CHANNEL_ID, RATE_SLEEP_SECONDS, BATCH_SIZE, DB_PATH are defined already.
 
+async def reserve_listing_in_db(listing_id: str) -> bool:
+    """
+    Attempt to atomically mark listing as 'in_progress' iff it's still pending.
+    Returns True if we successfully reserved it, False otherwise.
+    PostgreSQL + asyncpg version.
+    """
+    pool = await get_pg_pool()
+    async with pool.acquire() as conn:
+        q = """
+        UPDATE listings
+        SET status = 'in_progress'
+        WHERE listing_id = $1
+          AND (status IS NULL OR status = 'pending')
+          AND from_chat_id_channel IS NULL
+        RETURNING listing_id
+        """
+        row = await conn.fetchrow(q, listing_id)
+        return row is not None
+    
 async def send_photo_via_http(bot, chat_id, file_path, *, log_prefix=""):
     """Raw multipart upload to Telegram API. Returns parsed 'result' dict or None."""
     token = getattr(bot, "token", None)
@@ -106,148 +125,6 @@ async def send_photo_via_http(bot, chat_id, file_path, *, log_prefix=""):
     except Exception as e:
         #print(log_prefix, "send_photo_via_http exception:", repr(e))
         return None
-
-
-def extract_upload_result_info(sent):
-    """
-    Normalize upload result to (message_id, photo_file_id).
-    Accepts aiogram Message object or dict (raw HTTP JSON).
-    """
-    try:
-        # dict path (raw HTTP JSON)
-        if isinstance(sent, dict):
-            stored_id = sent.get("message_id") or sent.get("id") or (sent.get("result") and sent["result"].get("message_id"))
-            ph = sent.get("photo")
-            if ph and isinstance(ph, list):
-                return (stored_id, ph[-1].get("file_id"))
-            return (stored_id, None)
-
-        # aiogram Message object path
-        if hasattr(sent, "photo") and sent.photo:
-            return (getattr(sent, "message_id", None) or getattr(sent, "id", None), sent.photo[-1].file_id)
-        if hasattr(sent, "result") and getattr(sent.result, "photo", None):
-            return (getattr(sent.result, "message_id", None), sent.result.photo[-1].file_id)
-
-        return (getattr(sent, "message_id", None) or getattr(sent, "id", None), None)
-    except Exception:
-        return (None, None)
-
-
-async def create_and_persist_preview(bot, copied_msg, item, listing_id):
-    """
-    One-time preview creation:
-      - collects thumbnail candidates from copied_msg and item,
-      - downloads first successful candidate to thumbnails/<listing_id>.jpg,
-      - uploads to STORAGE_CHANNEL_ID (robust raw HTTP upload with aiogram fallback),
-      - saves from_chat_id_channel_preview, message_id_channel_preview, preview_upload_file_id.
-    Returns True if preview available (either existed or created), False if no preview and persisted 'no preview available'.
-    """
-    log_prefix = f"[preview {listing_id}]"
-
-    # If preview already exists (and not explicitly 'no preview available') skip
-    existing = item.get("preview_upload_file_id") or item.get("preview_uploaded_file_id")
-    if existing and str(existing).strip() and str(existing).lower() != "no preview available":
-        #print(log_prefix, "preview already exists; skipping creation.")
-        return True
-
-    # collect candidates: from copied_msg first, then item fallbacks
-    candidates = []
-    try:
-        if getattr(copied_msg, "video", None) and getattr(copied_msg.video, "thumbnail", None):
-            fid = copied_msg.video.thumbnail.file_id
-            #print(log_prefix, "copied_msg.video.thumbnail ->", fid)
-            candidates.append(fid)
-    except Exception:
-        pass
-    try:
-        if getattr(copied_msg, "photo", None):
-            photos = copied_msg.photo
-            pf = photos[-1] if len(photos) else photos[0]
-            fid = getattr(pf, "file_id", None)
-            #print(log_prefix, "copied_msg.photo ->", fid)
-            candidates.append(fid)
-    except Exception:
-        pass
-    try:
-        if getattr(copied_msg, "document", None) and getattr(copied_msg.document, "thumbnail", None):
-            fid = copied_msg.document.thumbnail.file_id
-            #print(log_prefix, "copied_msg.document.thumbnail ->", fid)
-            candidates.append(fid)
-    except Exception:
-        pass
-
-    # fallback keys from the DB row
-    fallback_keys = ["preview_uploaded_file_id", "preview_file_id", "thumb", "thumb_file_id", "file_id", "video_file_id"]
-    for k in fallback_keys:
-        v = item.get(k)
-        if not v:
-            continue
-        if k == "thumb" and isinstance(v, dict) and v.get("file_id"):
-            v = v["file_id"]
-        #print(log_prefix, f"candidate from item[{k}] ->", v)
-        candidates.append(v)
-
-    # dedupe & filter
-    seen = set()
-    candidates = [c for c in candidates if c and (c not in seen and not seen.add(c))]
-
-    if not candidates:
-        #print(log_prefix, "no thumbnail candidates; marking no preview")
-        await _save_preview_fields_to_db(listing_id, "", "", "no preview available")
-        item["preview_upload_file_id"] = "no preview available"
-        return False
-
-    dest_path = str(THUMB_DIR / f"{listing_id}.jpg")
-    for cand in candidates:
-        try:
-            ok = await download_telegram_file_to_path(bot, cand, dest_path, log_prefix=log_prefix)
-            if not ok:
-                #print(log_prefix, "download failed for candidate", cand)
-                continue
-
-            # upload via raw HTTP multipart; fallback to aiogram send if needed
-            sent_result = await send_photo_via_http(bot, STORAGE_CHANNEL_ID, dest_path, log_prefix=log_prefix)
-            if not sent_result:
-                try:
-                    with open(dest_path, "rb") as fh:
-                        sent_result = await bot.send_photo(chat_id=int(STORAGE_CHANNEL_ID), photo=fh, caption=None)
-                except Exception as e:
-                    #print(log_prefix, "upload fallback failed:", repr(e))
-                    sent_result = None
-
-            #print(log_prefix, "upload raw result:", repr(sent_result))
-            stored_msg_id, uploaded_file_id = extract_upload_result_info(sent_result)
-
-            if uploaded_file_id and stored_msg_id:
-                # persist and update in-memory
-                await _save_preview_fields_to_db(listing_id, str(STORAGE_CHANNEL_ID), str(stored_msg_id), uploaded_file_id)
-                item["from_chat_id_channel_preview"] = str(STORAGE_CHANNEL_ID)
-                item["message_id_channel_preview"] = str(stored_msg_id)
-                item["preview_upload_file_id"] = uploaded_file_id
-                #print(log_prefix, "preview created and persisted:", uploaded_file_id, stored_msg_id)
-                return True
-
-            # If upload returned no file_id
-            had_existing = bool(item.get("preview_upload_file_id") and str(item.get("preview_upload_file_id")).strip() and str(item.get("preview_upload_file_id")).lower() != "no preview available")
-            if had_existing:
-                #print(log_prefix, "upload didn't return file_id but existing preview exists; keep existing")
-                return True
-            else:
-                #print(log_prefix, "upload did not return file_id; marking no preview")
-                await _save_preview_fields_to_db(listing_id, "", "", "no preview available")
-                item["preview_upload_file_id"] = "no preview available"
-                return False
-
-        except Exception as e:
-            #print(log_prefix, "candidate handling exception:", repr(e))
-            continue
-
-    # exhausted
-    #print(log_prefix, "all candidates exhausted; marking no preview")
-    await _save_preview_fields_to_db(listing_id, "", "", "no preview available")
-    item["preview_upload_file_id"] = "no preview available"
-    return False
-
 
 # ---------- clean publish_pending_listings ----------
 async def publish_pending_listings(bot):
@@ -818,27 +695,6 @@ async def fetch_pending_batch(limit=BATCH_SIZE):
         """
         records = await conn.fetch(q, limit)
         return [dict(r) for r in records]
-
-
-async def reserve_listing_in_db(listing_id: str) -> bool:
-    """
-    Attempt to atomically mark listing as 'in_progress' iff it's still pending.
-    Returns True if we successfully reserved it, False otherwise.
-    PostgreSQL + asyncpg version.
-    """
-    pool = await get_pg_pool()
-    async with pool.acquire() as conn:
-        q = """
-        UPDATE listings
-        SET status = 'in_progress'
-        WHERE listing_id = $1
-          AND (status IS NULL OR status = 'pending')
-          AND from_chat_id_channel IS NULL
-        RETURNING listing_id
-        """
-        row = await conn.fetchrow(q, listing_id)
-        return row is not None
-
 
 async def mark_failed(listing_id: str, err_text: str):
     """

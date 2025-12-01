@@ -1,37 +1,31 @@
-# migrations/versions/002_add_listing_columns.py
 """
-Safe aiosqlite migration to add album_seq, last_error, retries to listings table
-only if they don't already exist.
+PostgreSQL migration to add album_seq, last_error, retries to listings table
+only if they do not already exist.
 """
 
 async def upgrade(conn):
-    """
-    conn: an aiosqlite.Connection instance (awaitable operations supported).
-    This function is async and will be awaited by the migration runner.
-    """
-    # fetch existing columns
-    cur = await conn.execute("PRAGMA table_info(listings);")
-    rows = await cur.fetchall()
-    existing = [r[1] for r in rows]  # PRAGMA table_info returns: cid, name, type, ...
+    # Fetch existing columns from Postgres catalog
+    rows = await conn.fetch("""
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_name = 'listings';
+    """)
+    existing = {r['column_name'] for r in rows}
 
     stmts = []
+
     if "album_seq" not in existing:
         stmts.append("ALTER TABLE listings ADD COLUMN album_seq INTEGER;")
+
     if "last_error" not in existing:
         stmts.append("ALTER TABLE listings ADD COLUMN last_error TEXT;")
+
     if "retries" not in existing:
         stmts.append("ALTER TABLE listings ADD COLUMN retries INTEGER DEFAULT 0;")
 
-    if not stmts:
-        # nothing to do
-        return
-
-    # apply each ALTER (wrapped in try/except to be robust)
-    for s in stmts:
+    # Apply ALTER TABLE statements one by one
+    for sql in stmts:
         try:
-            await conn.execute(s)
+            await conn.execute(sql)
         except Exception as exc:
-            # If something odd happens, raise so the migration runner reports it.
-            raise RuntimeError(f"Failed to execute '{s}': {exc}") from exc
-
-    await conn.commit()
+            raise RuntimeError(f"Migration failed executing '{sql}': {exc}") from exc
